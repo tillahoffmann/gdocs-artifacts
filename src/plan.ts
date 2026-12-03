@@ -4,8 +4,17 @@
 // style requests, and edits that would touch other people's comments or pending suggestions are refused.
 import { diffArrays, diffLines } from "diff";
 import type { docs_v1 } from "googleapis";
-import { type Atom, isFresh, type Segment, suggestions } from "./ir.js";
-import { MARKS, type Marks, type MarkValue, PARAGRAPH_RULES, type Props, sameMarks } from "./rules.js";
+import { type Atom, isFresh, type Segment, suggestions, whole } from "./ir.js";
+import {
+  isCode,
+  MARKS,
+  type Marks,
+  type MarkValue,
+  PARAGRAPH_RULES,
+  type Paragraph,
+  type Props,
+  sameMarks,
+} from "./rules.js";
 
 type Request = docs_v1.Schema$Request;
 type Range = docs_v1.Schema$Range;
@@ -29,6 +38,8 @@ export type PlanOptions = {
   docmd(atoms: Atom[]): string;
   /** What a pending suggestion does ("Add: …"), for messages; by default, its ID. */
   name?(id: string): string;
+  /** The request that adds the element (a chip) with this key at `location`, or why it can't be added. */
+  element?(key: string, location: docs_v1.Schema$Location): Request | string;
 };
 
 export type Plan = { requests: Request[]; problems: Problem[] };
@@ -290,18 +301,15 @@ function align(
   });
   const same = (d: Atom | undefined, x: Atom) => !!d && diffKey(d) === diffKey(plain(x));
   /** Whether all of the paragraph that `edited[k]` ends is new: inserted, or deleted. */
-  const whole = (k: number, part: "ins" | "del") => {
-    let q = k - 1;
-    while (edited[q]?.kind === "annotation") q--;
-    if (!edited[q] || ofKind(edited[q], "end", "boundary")) return false;
-    for (; edited[q] && !ofKind(edited[q], "end", "boundary"); q--)
-      if (edited[q]?.kind !== "annotation" && !isFresh(edited[q]?.[part])) return false;
-    return true;
+  const isWhole = (k: number, part: "ins" | "del") => {
+    let q = k;
+    while (q > 0 && !ofKind(edited[q - 1], "end", "boundary")) q--;
+    return whole(edited.slice(q, k), (a) => isFresh(a[part]));
   };
   const following = (d: Atom) => segment.atoms.slice(segment.atoms.indexOf(d) + 1).find((y) => y.kind !== "annotation");
   /** The edit without its new suggestions should read as the doc does; the first line where it doesn't. */
   const differs = (why: string): { problem: Problem } => {
-    const kept = edited.filter((x, k) => !isFresh(x.ins) && !(x.kind === "end" && whole(k, "ins"))).map(plain);
+    const kept = edited.filter((x, k) => !isFresh(x.ins) && !(x.kind === "end" && isWhole(k, "ins"))).map(plain);
     const changed = diffLines(docmd(segment.atoms), docmd(kept)).filter((c) => c.added || c.removed);
     const line = (added: boolean) =>
       changed
@@ -324,13 +332,14 @@ function align(
     // A new paragraph's break goes with it, unless the doc has a paragraph to put its text in (an empty cell);
     // a deleted paragraph's break goes too, unless it's the last before a table or the segment's end.
     const end = x.kind === "end";
-    if ((isFresh(x.ins) && !end) || (end && (isFresh(x.ins) || whole(k, "ins")) && d?.kind !== "end")) {
+    if ((isFresh(x.ins) && !end) || (end && (isFresh(x.ins) || isWhole(k, "ins")) && d?.kind !== "end")) {
       add("ins");
-      next.push(plain(x));
+      // A new paragraph has the style its end suggests.
+      next.push(end && x.styleChanges.some(isFresh) ? { ...plain(x), props: x.reprops ?? x.props } : plain(x));
       continue;
     }
     const removable = !!d && ofKind(following(d), "text", "element", "end");
-    if ((isFresh(x.del) && !end) || (end && (isFresh(x.del) || whole(k, "del")) && removable)) {
+    if ((isFresh(x.del) && !end) || (end && (isFresh(x.del) || isWhole(k, "del")) && removable)) {
       if (!same(d, x)) return mismatch(d, "the text in {--…--} isn't the doc's");
       add("del");
       v++;
@@ -348,7 +357,7 @@ function align(
       return { problem: { code: "unsupported_edit", message: PARAGRAPH_SUGGESTION } };
     // A suggested change of the paragraph's style is written as the style it suggests.
     if (end && restyle) next.push({ ...plain(x), props: x.reprops ?? x.props });
-    else next.push(restyle ? { ...plain(x), marks: x.restyled ?? x.marks } : x);
+    else next.push(restyle ? { ...plain(x), marks: x.restyled ?? x.marks } : plain(x));
     v++;
   }
   if (v < doc.length) return differs("the edit leaves out text of the doc");
@@ -365,12 +374,6 @@ const end = (a: Atom) => (a.index ?? 0) + (a.size ?? 0);
 /** Length in the doc: parsed atoms have no size. */
 const length = (a: Atom) => (a.kind === "text" ? a.key.length : a.kind === "annotation" ? 0 : 1);
 
-const SEPARATE_LIST =
-  "this list item would be in a separate list, not the one docmd puts it in: a new item joins a list when it " +
-  "follows an item at its own level. Moving items between lists isn't supported yet.";
-const JOINED_LIST =
-  "this list item would join the list before it, not start a new one as docmd says. Moving items between " +
-  "lists isn't supported yet.";
 const SUGGEST =
   "As suggestions (the default mode), write each change in CriticMarkup: {++added++}, {--removed--}, " +
   "{~~old~>new~~}, and formatting as {~~word~>**word**~~}; the rest stays as read shows it. " +
@@ -394,6 +397,8 @@ function build(ctx: Context, hs: Hunk[], window: Window): Plan & { invalid?: str
   const atomAt = (i: number) => all[bound(indexes, i)];
   const before = (i: number) => all[bound(indexes, i) - 1];
   const firstEnd = (i: number) => ctx.ends[bound(ctx.endIndexes, i)];
+  /** The comment threads' ranges in this segment. */
+  const ranges = opts.threads.flatMap((t) => t.ranges).filter((r) => (r.segmentId ?? "") === segment.id);
   const atomRange = (t: Token[], o: number, l: number, atoms: Atom[]) =>
     l ? atoms.slice(t[o]?.from, t[o + l - 1]?.to) : [];
   const atomStart = (t: Token[], o: number, atoms: Atom[]) => (o < t.length ? (t[o]?.from ?? 0) : atoms.length);
@@ -492,43 +497,66 @@ function build(ctx: Context, hs: Hunk[], window: Window): Plan & { invalid?: str
     const merges = !opts.suggest && removed.some((x) => x.kind === "end");
     const mergedProps = merges && !startsParagraph ? (firstEnd(i)?.props ?? atJ) : atJ;
 
-    let text = "";
+    // What goes in: runs of text, and elements (chips), each its own request.
+    const pieces: (string | Atom)[] = [];
     for (const x of inserted) {
       // Text of a pending suggestion that isn't in the doc: an edited suggestion.
       for (const id of [x.ins, x.del]) if (id) problems.push(suggestionProblem(opts.name(id)));
-      if (x.kind === "text") text += x.key;
-      else if (x.kind === "end") text += "\n";
+      const last = pieces.length - 1;
+      const add = (t: string) => {
+        if (typeof pieces[last] === "string") pieces[last] += t;
+        else pieces.push(t);
+      };
+      if (x.kind === "text") add(x.key);
+      else if (x.kind === "end") add("\n");
       else if (x.kind === "annotation") problems.push(commentProblem);
+      else if (x.kind === "element") pieces.push(x);
       else
         problems.push({
           code: "unsupported_edit",
-          message:
-            x.kind === "element"
-              ? `adding ${opts.docmd([x])} isn't supported yet.`
-              : "changing table structure isn't supported yet: edit the text in the cells.",
+          message: "changing table structure isn't supported yet: edit the text in the cells.",
         });
     }
+    const text = pieces.reduce<number>((n, p) => n + (typeof p === "string" ? p.length : 1), 0);
     // Docs keeps text inserted at either edge of a comment's anchor out of it. So new text right before a
     // thread's `==}` goes in before the text it replaces, inside the anchor; added at an edge, it can't go in.
     // A suggested replace goes in the order the docmd gives, so it can't have its new text at the edge.
+    // A highlight widened to a whole code span isn't the comment's edge: text that goes in strictly within the
+    // thread's real range is in it, and new code inside the span shows in the highlight anyway.
     const from = atomStart(b, h.n, next);
     const opens = next[from - 1]?.key === "{==";
     const closes = next[from + inserted.length]?.key === "==}";
-    if (text && !deleted.length && (opens || closes)) problems.push(edgeProblem);
     const flat = !removed.some((y) => y.kind === "end") && !inserted.some((y) => y.kind === "end");
     const x =
       h.insFirst !== undefined ? (h.insFirst ? i : j) : text && closes && !opens && deleted.length && flat ? i : j;
+    const outside = (side: "opens" | "closes") => {
+      const within = ranges.some((r) => (r.startIndex ?? 0) < x && x < (r.endIndex ?? 0));
+      const neighbour = side === "opens" ? atomAt(j) : before(i);
+      const code = (y?: Atom) => y?.kind === "text" && isCode(y.marks);
+      return !within && !(inserted.every(code) && code(neighbour));
+    };
+    if (text && !deleted.length && ((opens && outside("opens")) || (closes && outside("closes"))))
+      problems.push(edgeProblem);
     if (text && deleted.length && h.insFirst !== undefined && (h.insFirst ? opens : closes))
-      problems.push(h.insFirst ? replaceAtStart : replaceAtEnd);
+      if (outside(h.insFirst ? "opens" : "closes")) problems.push(h.insFirst ? replaceAtStart : replaceAtEnd);
 
     const requests: Request[] = [];
-    if (text) requests.push({ insertText: { location: where({ index: x }), text } });
-    const moved = x === i ? text.length : 0;
+    let offset = x;
+    for (const p of pieces) {
+      if (typeof p === "string") requests.push({ insertText: { location: where({ index: offset }), text: p } });
+      else {
+        const request = opts.element?.(p.key, where({ index: offset })) ?? `adding ${opts.docmd([p])} isn't supported.`;
+        if (typeof request === "string") problems.push({ code: "unsupported_edit", message: request });
+        else requests.push(request);
+      }
+      offset += typeof p === "string" ? p.length : 1;
+    }
+    const moved = x === i ? text : 0;
     if (j > i) requests.push({ deleteContentRange: { range: where({ startIndex: i + moved, endIndex: j + moved }) } });
     // Hunks at the same index (an insertion right before a replaced word) go in last to first, so that each
     // lands before the text of the ones after it.
     pass1.push({ i, k: pass1.length, requests });
-    const delta = text.length - (opts.suggest ? 0 : j - i);
+    const delta = text - (opts.suggest ? 0 : j - i);
     // Where the inserted text ends up: at i if it went in there or once [i, j) is gone, else at j.
     const at = opts.suggest && x === j ? j : i;
     placed.push({ i, j, x, inserted, delta, at, atJ, ...(merges ? { merges: mergedProps } : {}) });
@@ -592,49 +620,8 @@ function build(ctx: Context, hs: Hunk[], window: Window): Plan & { invalid?: str
     flush();
   };
 
-  /** Style requests for consecutive paragraphs (given by their ends) whose style changes, one per run that
-   * changes the same way. */
-  const paragraphs = (ends: { current: Props; to: Atom; at: number; suggested?: string }[]) => {
-    const desired = (e: (typeof ends)[number]) => e.to.props ?? { heading: 0 };
-    // Each list item continues the list of the item before it, or starts another list, as the docmd says. No
-    // request moves an item between lists; items that get bullets together make one list.
-    ends.forEach((e, k) => {
-      const before = ends[k - 1];
-      const list = desired(e).list;
-      if (!before || !list || (!e.current.list && !before.current.list)) return;
-      const joins = desired(before).list?.id === list.id;
-      if (joins !== (!!e.current.list && before.current.list?.id === e.current.list.id))
-        problems.push({ code: "unsupported_edit", message: joins ? SEPARATE_LIST : JOINED_LIST });
-    });
-    for (const rule of PARAGRAPH_RULES) {
-      for (let k = 0; k < ends.length; ) {
-        const first = ends[k] as (typeof ends)[number];
-        let m = k + 1;
-        if (rule.same(first.current, desired(first))) {
-          k = m;
-          continue;
-        }
-        if (first.suggested) problems.push(suggestionProblem(opts.name(first.suggested)));
-        for (; m < ends.length; m++) {
-          const e = ends[m] as (typeof ends)[number];
-          const alike = rule.same(e.current, first.current) && rule.same(desired(e), desired(first));
-          if (!alike || e.suggested) break;
-        }
-        const last = ends[m - 1] as (typeof ends)[number];
-        const change = rule.change(
-          where({ startIndex: first.at, endIndex: last.at + 1 }),
-          first.current,
-          desired(first),
-        );
-        if (typeof change === "string") problems.push({ code: "unsupported_edit", message: change });
-        else pass2.push(...change);
-        k = m;
-      }
-    }
-  };
-
   // Paragraph ends of the edited docmd, with their style once the text is written.
-  const ends: { current: Props; to: Atom; at: number; suggested?: string }[] = [];
+  const ends: { current: Props; to: Atom; at: number; suggested?: string; from?: Atom }[] = [];
 
   // Atoms the diff matched: their marks and paragraph styles.
   const equalPairs: { from: Marks; to: Atom; at: number; suggested?: string }[] = [];
@@ -649,6 +636,7 @@ function build(ctx: Context, hs: Hunk[], window: Window): Plan & { invalid?: str
       const suggested = x.ins ?? x.del ?? x.styleChanges[0];
       if (x.kind === "end")
         ends.push({
+          from: x,
           current: merged.get(x) ?? x.props ?? { heading: 0 },
           to,
           at,
@@ -685,21 +673,41 @@ function build(ctx: Context, hs: Hunk[], window: Window): Plan & { invalid?: str
     marks(pairs);
   });
 
-  // Consecutive paragraphs are changed together (one list, not one per item).
+  const isGone = (x: Atom) => gone.some(([i, j]) => (x.index ?? 0) >= i && (x.index ?? 0) < j);
+  // Paragraph styles: each rule changes the paragraphs it says differ, and those that involves.
   const { ordinal } = ctx;
   ends.sort((x, y) => (ordinal.get(x.to) ?? 0) - (ordinal.get(y.to) ?? 0));
-  let run: typeof ends = [];
-  for (const e of [...ends, undefined]) {
-    const last = run.at(-1);
-    if (last && (!e || (ordinal.get(e.to) ?? 0) !== (ordinal.get(last.to) ?? 0) + 1)) {
-      paragraphs(run);
-      run = [];
+  // Where each paragraph starts: after the paragraph end before it, which can be one the docmd doesn't show
+  // (an empty paragraph, or one deleted as a suggestion), unless that's a table.
+  const shown = new Set(ends.map((e) => e.from));
+  const breaks = [
+    ...ends.map((e) => ({ at: e.at, end: true })),
+    ...all
+      .filter((y) => !shown.has(y) && ofKind(y, "end", "boundary") && (opts.suggest || !isGone(y)))
+      .map((y) => ({ at: (y.index ?? 0) + shift(y.index ?? 0), end: y.kind === "end" })),
+  ].sort((x, y) => x.at - y.at);
+  const ps: (Paragraph & { suggested?: string })[] = ends.map((e) => {
+    const prev = breaks.filter((m) => m.at < e.at).at(-1);
+    const start = prev ? (prev.end ? prev.at + 1 : undefined) : all[0]?.index;
+    const desired = e.to.props ?? { heading: 0 };
+    return { start, end: e.at, current: e.current, desired, suggested: e.suggested, added: !e.from };
+  });
+  for (const rule of PARAGRAPH_RULES) {
+    const changed = ps.flatMap((p, k) =>
+      (rule.differs ? rule.differs(ps, k) : !rule.same(p.current, p.desired)) ? [k] : [],
+    );
+    if (!changed.length) continue;
+    const ks = rule.involves?.(ps, changed, opts.suggest) ?? changed;
+    for (const k of ks) {
+      const id = ps[k]?.suggested;
+      if (id) problems.push(suggestionProblem(opts.name(id)));
     }
-    if (e) run.push(e);
+    const change = rule.change(ps, ks, where, opts.suggest);
+    if (typeof change === "string") problems.push({ code: "unsupported_edit", message: change });
+    else pass2.push(...change);
   }
 
   // A thread may lose some of its text, but not all of it (whitespace aside): then it has no anchor left.
-  const isGone = (x: Atom) => gone.some(([i, j]) => (x.index ?? 0) >= i && (x.index ?? 0) < j);
   for (const t of opts.threads) {
     if (t.ranges.some((r) => (r.segmentId ?? "") !== segment.id)) continue;
     const anchored = t.ranges.flatMap((r) =>

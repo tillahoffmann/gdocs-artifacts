@@ -182,17 +182,43 @@ describe("each reading of the docmd is the serializer's Markdown of it", () => {
       ],
       "{=={~~`ab`~>`abc`~~}==}{>>@Ann: Why?<<}",
     ],
+    [
+      // Once accepted, it's an empty paragraph, which has no heading to show.
+      "a heading whose text and heading are both suggested away",
+      [{ parts: [{ text: "ab", del: "s1", comment: "Why?" }], heading: 2, suggested: { id: "s1", heading: 0 } }],
+      "{--## {==ab==}{>>@Ann: Why?<<}--}",
+    ],
+    [
+      "an empty list item",
+      [
+        { parts: [{ text: "a" }], level: 0, list: "numbered" },
+        { parts: [], level: 0, list: "numbered" },
+        { parts: [{ text: "c" }], level: 0, list: "numbered" },
+      ],
+      "1. a\n2.\n3. c",
+    ],
   ])("%s", (_, blocks, expected) => {
     expect(roundTrip(docOf(blocks)).docmd).toBe(expected);
   });
 
   test("a paragraph docmd can't show is a token, with its comments, that edits keep", () => {
-    // A heading whose text and heading are both suggested away: once accepted, it's an empty paragraph, which
-    // Markdown can't show.
+    // An insertion and a deletion by different people in one code span: CriticMarkup isn't read in code, so the
+    // span can only be one change.
     const { docmd, opaque } = roundTrip(
-      docOf([{ parts: [{ text: "ab", del: "s1", comment: "Why?" }], heading: 2, suggested: { id: "s1", heading: 0 } }]),
+      docOf([
+        {
+          parts: [
+            { text: "x " },
+            { text: "a", style: CODE, ins: "s1" },
+            { text: "b", style: CODE, del: "s2" },
+            { text: "c", style: CODE },
+            { text: " y", comment: "Why?" },
+          ],
+          heading: 2,
+        },
+      ]),
     );
-    expect(docmd).toBe("## {{opaque:paragraph:ab}}{>>@Ann: Why?<<}");
+    expect(docmd).toBe("## {{opaque:paragraph:x bc y}}{>>@Ann: Why?<<}");
     expect(opaque).toHaveLength(1);
   });
 });

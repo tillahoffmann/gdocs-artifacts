@@ -28,6 +28,7 @@ import {
   reblocks,
   restyleKey,
   type Segment,
+  whole,
 } from "./ir.js";
 import { escapeCell, LINE_BREAK, parse, type Reading, readMarkdown, Unsupported, WRAPPERS } from "./parse.js";
 import { field, isCode, type Marks, type Props, raw, sameMarks } from "./rules.js";
@@ -57,13 +58,7 @@ export function load(doc: Doc, opts: RenderOptions = {}) {
   const isFirstTab = !opts.tabId || opts.tabId === doc.tabs?.[0]?.tabProperties?.tabId;
   // Threads whose text was deleted have no anchor left; they go at the end of the first tab.
   const unanchored = isFirstTab && !opts.section ? shown.filter((c) => !threads.some((t) => t.comment === c)) : [];
-  const authors = new Map(
-    (doc.suggestions ?? []).flatMap((s) => {
-      const name = s.headPost?.author?.displayName;
-      return s.suggestionId && name ? [[s.suggestionId, name] as const] : [];
-    }),
-  );
-  return { tab, threads, segments: fromDoc(tab, threads, unanchored, authors) };
+  return { tab, threads, segments: fromDoc(tab, threads, unanchored, doc.suggestions ?? []) };
 }
 
 export function findTab(doc: Doc, tabId?: string): Tab {
@@ -114,7 +109,26 @@ export type Opaque = { atoms: Atom[]; key: string };
  * every combination of suggestions in code, for one) is shown as {{opaque:paragraph:<its text>}}, with its
  * threads' comments after it, and listed in `opaque`: edits keep it as it is.
  */
-export function renderTab(segments: Segment[], opts: { section?: string } = {}) {
+export function renderTab(
+  segments: Segment[],
+  opts: { section?: string } = {},
+): { docmd: string; opaque: Opaque[]; segments: Segment[] } {
+  try {
+    return renderAs(segments, opts);
+  } catch (e) {
+    // Suggested tables, rows and columns docmd can't show are shown as they are now, their cells' text with its
+    // suggestions.
+    const structural = (a: Atom) => a.kind === "boundary" && (a.ins || a.del);
+    if (!segments.some((s) => s.atoms.some(structural))) throw e;
+    const plain = segments.map((s) => ({
+      ...s,
+      atoms: s.atoms.map((a) => (structural(a) ? { ...a, ins: undefined, del: undefined } : a)),
+    }));
+    return renderAs(plain, opts);
+  }
+}
+
+function renderAs(segments: Segment[], opts: { section?: string }) {
   const [body, ...footnotes] = segments;
   const atoms = opts.section ? section(body?.atoms ?? [], opts.section) : (body?.atoms ?? []);
   const subject = [{ id: body?.id ?? "", atoms }, ...footnotes];
@@ -273,8 +287,9 @@ type Item = {
   /** A thread without an anchor, on a line of its own after the body. */
   tail?: boolean;
   block?: boolean;
-  /** Who suggested a block change. */
+  /** Who suggested a block change, and the replies to it. */
   authors?: string[];
+  replies?: Record<string, string[]>;
   /** The atom of the doc it is, and where it is in the docmd. */
   src?: Atom;
   out?: number;
@@ -299,7 +314,8 @@ function items(atoms: Atom[], body: boolean): Item[] {
       if (end.key === "cell") cell = true;
       if (end.key === "/table") cell = false;
       text.old = text.new = false;
-      out.push({ old: end, new: end, src: end });
+      // (A suggested table, row or column is in one reading.)
+      out.push(end.ins || end.del ? atomItem(end) : { old: end, new: end, src: end });
       continue;
     }
     if (end?.hidden) continue;
@@ -351,7 +367,7 @@ function items(atoms: Atom[], body: boolean): Item[] {
       if (reblocked) {
         const unit = `block:${end.styleChanges.join(" ")}`;
         const plain = steps.every((s) => s.note === undefined && !s.unit && s.old && s.new);
-        out.push({ block: true, unit, authors: end.authors });
+        out.push({ block: true, unit, authors: end.authors, replies: end.replies });
         if (plain) for (const s of steps) s.unit = unit;
       }
       out.push(...steps);
@@ -364,7 +380,7 @@ function items(atoms: Atom[], body: boolean): Item[] {
         if (steps.some((s) => s.note === undefined && s[side])) text[side] = true;
         const p = item[side]?.props;
         if (!item[side]) continue;
-        if (!cell && !p?.heading && !p?.list && !text[side]) {
+        if (!cell && !p?.list && !text[side]) {
           item[side] = undefined;
           item.unit ??= steps.findLast((s) => s.unit)?.unit;
         }
@@ -600,6 +616,7 @@ type Unit = {
   items: Item[];
   range: Partial<Record<Side, [number, number]>>;
   authors?: string[];
+  replies?: Record<string, string[]>;
   /** The suggestions joined in it, if there are several. */
   ids?: Set<string>;
 };
@@ -703,25 +720,33 @@ function weave(all: Item[], texts: Record<Side, string>, reads: Record<Side, Rea
     } else if (s.note === undefined) run = undefined;
   }
   const steps = codeSpans(all, reads);
+  // The paragraph end at or after each step: Markdown of a block that changes is that paragraph's.
+  const owners: (Item | undefined)[] = [];
+  for (let k = steps.length - 1; k >= 0; k--) owners[k] = steps[k]?.src?.kind === "end" ? steps[k] : owners[k + 1];
   let out = "";
   const pos: Record<Side, number> = { old: 0, new: 0 };
   let region: Item[] = [];
-  for (const s of steps) {
+  let start = 0;
+  const flushed = (k: number, anchor?: Record<Side, number>) => {
+    const docmd = flush(region, texts, reads, pos, out.length, owners[start], anchor);
+    region = [];
+    start = k + 1;
+    return docmd;
+  };
+  for (const [k, s] of steps.entries()) {
     const { old, new: next } = s.at ?? {};
     if (s.tail) {
-      out += flush(region, texts, reads, pos, out.length);
-      region = [];
+      out += flushed(k);
       out += `\n${s.note}\n`;
     } else if (old && next && !s.unit) {
-      out += flush(region, texts, reads, pos, out.length, { old: old[0], new: next[0] });
-      region = [];
+      out += flushed(k, { old: old[0], new: next[0] });
       s.out = out.length;
       out += s.literal === "new" ? slice("new", next) : slice("old", old);
       pos.old = old[1];
       pos.new = next[1];
     } else region.push(s);
   }
-  return out + flush(region, texts, reads, pos, out.length, { old: texts.old.length, new: texts.new.length });
+  return out + flushed(steps.length, { old: texts.old.length, new: texts.new.length });
 }
 
 /** Where the Markdown between two atoms splits: after the formatting that closes there, before that which opens;
@@ -745,6 +770,7 @@ function flush(
   reads: Record<Side, Reading>,
   pos: Record<Side, number>,
   base: number,
+  owner?: Item,
   anchor?: Record<Side, number>,
 ): string {
   const end = (side: Side) => region.reduce((n, s) => Math.max(n, s.at?.[side]?.[1] ?? 0), pos[side]);
@@ -768,7 +794,15 @@ function flush(
       last.items.push(s);
       last.ids ??= new Set([last.id]);
       if (s.unit) last.ids.add(s.unit);
-    } else units.push({ id: s.unit ?? "", block: !!s.block, items: s.block ? [] : [s], range: {}, authors: s.authors });
+    } else
+      units.push({
+        id: s.unit ?? "",
+        block: !!s.block,
+        items: s.block ? [] : [s],
+        range: {},
+        authors: s.authors,
+        replies: s.replies,
+      });
     unitOf.set(s, units.length - 1);
   }
   for (const u of units)
@@ -959,24 +993,34 @@ function flush(
 
   pos.old = to.old;
   pos.new = to.new;
-  // Who made each change: after it, or after the last of the changes right next to it by the same people.
-  // (A change of only Markdown, where a reading has no atoms, is the region's suggestions'.)
+  // Who made each change, and the replies to it: after it, or after the last of the changes right next to it
+  // by the same people. (A change of only Markdown, where a reading has no atoms, is of the block's markup:
+  // it's the suggestions' on the paragraph's end, or else the region's.)
   const by = (items: Item[]) => items.flatMap((s) => [...(s.authors ?? []), ...(s.src?.authors ?? [])]);
-  const authors = units.map((u) => [
-    ...new Set([...(u.authors ?? []), ...by(u.id || u.items.length ? u.items : region)]),
-  ]);
-  const placed = placeNotes(region, unitOf, pieces, reads, pos, to);
+  const markup = by(owner ? [owner] : []);
+  const madeBy = (u: Unit) => (u.id || u.items.length ? u.items : markup.length && owner ? [owner] : region);
+  const authors = units.map((u) => [...new Set([...(u.authors ?? []), ...by(madeBy(u))])]);
+  const replies = units.map((u) =>
+    Object.assign({}, u.replies, ...madeBy(u).flatMap((s) => [s.replies, s.src?.replies])),
+  );
+  const placed = placeNotes(region, unitOf, pieces, texts, reads, pos, to);
   // The docmd, and where each atom is in it. (A change in another says who made it after the other.)
   let out = "";
   let depth = 0;
+  let pending: Record<string, string[]> = {};
   for (const [k, p] of placed.entries()) {
     if (p.kind !== "text") {
       out += p.value;
       const next = placed[k + 1];
       if (p.kind === "mark" && p.role !== "mid") depth += p.role === "open" ? 1 : -1;
-      const names = p.kind === "mark" && p.role === "close" && !depth ? (authors[p.unit] ?? []) : [];
+      if (p.kind !== "mark" || p.role !== "close" || depth) continue;
+      const names = authors[p.unit] ?? [];
+      Object.assign(pending, replies[p.unit]);
       const same = next?.kind === "mark" && next.role === "open" && authors[next.unit]?.join() === names.join();
-      if (!same) for (const name of names) out += `{>>${byline(field(name, ":;"))}<<}`;
+      if (same) continue;
+      for (const name of names) out += `{>>${byline(field(name, ":;"))}<<}`;
+      out += Object.values(pending).flat().join("");
+      pending = {};
       continue;
     }
     const side = p.side === "both" ? "old" : p.side;
@@ -998,6 +1042,7 @@ function placeNotes(
   region: Item[],
   unitOf: Map<Item, number>,
   pieces: Piece[],
+  texts: Record<Side, string>,
   reads: Record<Side, Reading>,
   pos: Record<Side, number>,
   to: Record<Side, number>,
@@ -1061,7 +1106,16 @@ function placeNotes(
       const gap = split(reads[side], prev.at[side][1], next.at?.[side]?.[0] ?? 0);
       inText(side, gap, s.note, (p) => p.kind === "text" && p.unit === u);
     } else if (next && u !== undefined) {
-      // Before a change (or where it would be, if it's only line endings, which went outside it).
+      // Before a change that starts with block markup: in it, after the markup ("{--## {==Title…").
+      const side: Side = next.at?.old ? "old" : "new";
+      const first = next.at?.[side]?.[0];
+      const lead = out.find((p) => p.kind === "text" && p.unit === u && p.side === side);
+      const markup = lead?.kind === "text" && first !== undefined ? texts[side].slice(lead[side]?.[0], first) : "";
+      if (/^([ \t]*(#{1,6}|[-+*]|\d+[.)])[ \t]+)+$/.test(markup)) {
+        inText(side, first as number, s.note, (p) => p.kind === "text" && p.unit === u);
+        continue;
+      }
+      // Else before it (or where it would be, if it's only line endings, which went outside it).
       const of = (p: Piece) => (p.kind === "mark" || p.kind === "text" ? p.unit : undefined);
       const at = out.findIndex((p) => of(p) === u);
       insert(at >= 0 ? at : out.findLastIndex((p) => (of(p) ?? -1) < u && of(p) !== undefined) + 1 || 1, s.note);
@@ -1099,8 +1153,8 @@ function shownParagraphs(atoms: Atom[]): { text: string; end?: Atom }[] {
     const text = content.filter((a) => a.kind !== "annotation");
     // A paragraph whose text is all inserted or deleted is shown inserted or deleted with its end, whichever its
     // end is: Markdown has no empty paragraphs.
-    const plain = end?.kind === "end" && !end.props?.heading && !end.props?.list && text.length > 0;
-    const whole = plain && (text.every((t) => t.ins) || text.every((t) => t.del && !t.ins));
+    const plain = end?.kind === "end" && !end.props?.list && text.length > 0;
+    const all = plain && (whole(text, (t) => !!t.ins) || whole(text, (t) => !!t.del && !t.ins));
     const line: string[] = [];
     let notes = "";
     for (const a of [...content, ...(end ? [end] : [])]) {
@@ -1108,7 +1162,7 @@ function shownParagraphs(atoms: Atom[]): { text: string; end?: Atom }[] {
         notes += note(a);
         continue;
       }
-      const suggestions = `${whole && a === end ? "|" : `${a.ins ?? ""}|${a.del ?? ""}`}|${a.styleChanges.join(" ")}`;
+      const suggestions = `${all && a === end ? "|" : `${a.ins ?? ""}|${a.del ?? ""}`}|${a.styleChanges.join(" ")}`;
       const shown =
         a.kind === "end"
           ? `end ${props(a.props)} ${suggestions} ${props(a.reprops)}`
@@ -1128,8 +1182,8 @@ export function comparable(segments: Segment[]) {
   return toDocmd(
     segments.map(({ id, atoms }) => ({
       id,
-      // (Not who made the suggestions: what the edit intends can't say.)
-      atoms: atoms.map(({ authors: _, ...a }) => (isThread(a) ? { ...a, nodes: [raw(a.key)] } : a)),
+      // (Not who made the suggestions, or the replies to them: what the edit intends can't say.)
+      atoms: atoms.map(({ authors: _, replies: __, ...a }) => (isThread(a) ? { ...a, nodes: [raw(a.key)] } : a)),
     })),
   );
 }

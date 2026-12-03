@@ -21,6 +21,7 @@ import {
 
 type Tab = docs_v1.Schema$DocumentTab;
 type Comment = docs_v1.Schema$CommentThread;
+type SuggestionThread = docs_v1.Schema$SuggestionThread;
 
 export type Atom = {
   /** A code point of text, an inline element, a paragraph's end (its "\n"), a table or block boundary, or a
@@ -55,6 +56,8 @@ export type Atom = {
   reprops?: Props;
   /** Who suggested the pending suggestions on the atom, in the doc. */
   authors?: string[];
+  /** The replies to them, as comments' docmd, by suggestion ID. */
+  replies?: Record<string, string[]>;
 };
 
 /** A placeholder ID for a suggestion that docmd adds; it can't be written in docmd. */
@@ -128,12 +131,12 @@ export function anchored(tab: Tab, comments: Comment[]): Thread[] {
 }
 
 /** The tab's atoms, with the given threads as annotations; `unanchored` threads go at the end of the body.
- * `authors` has who made each suggestion, by its ID. */
+ * `suggested` has who made each suggestion, and the replies to it. */
 export function fromDoc(
   tab: Tab,
   threads: Thread[] = [],
   unanchored: Comment[] = [],
-  authors: ReadonlyMap<string, string> = new Map(),
+  suggested: SuggestionThread[] = [],
 ): Segment[] {
   const footnotes: string[] = [];
   const ctx: Context = {
@@ -156,9 +159,16 @@ export function fromDoc(
     ctx.segmentId = id;
     segments.push({ id, atoms: newParagraphs(ctx, structural(ctx, tab.footnotes?.[id]?.content ?? [])) });
   }
+  const of = new Map(suggested.map((s) => [s.suggestionId ?? "", s]));
   for (const a of segments.flatMap((s) => s.atoms)) {
-    const names = [...suggestions([a])].flatMap((id) => authors.get(id) ?? []);
+    const ids = [...suggestions([a])].filter((id) => of.has(id));
+    const names = ids.flatMap((id) => of.get(id)?.headPost?.author?.displayName ?? []);
     if (names.length) a.authors = [...new Set(names)];
+    const replies = ids.flatMap((id) => {
+      const posts = (of.get(id)?.replies ?? []).filter((p) => p.content && !p.deleted);
+      return posts.length ? [[id, posts.map((p) => comment(p.author?.displayName, p.content))] as const] : [];
+    });
+    if (replies.length) a.replies = Object.fromEntries(replies);
   }
   return segments;
 }
@@ -185,13 +195,18 @@ function newParagraphs(ctx: Context, atoms: Atom[]): Atom[] {
     const old = end && ctx.unsuggested.get(end);
     const id = text(content)[0]?.ins;
     if (!end || !old || !id) return;
-    let k = i - 1;
     const within = (n: number) => list[n]?.end?.kind === "end" && list[n]?.end?.ins === id;
-    while (within(k) && text(list[k]?.content ?? []).every((a) => a.ins === id)) k--;
+    // (Over empty paragraphs, which docmd doesn't show.)
+    const empty = (n: number) => !!list[n]?.end?.hidden && !text(list[n]?.content ?? []).length;
     // The first end of the run: the old text's, or a new paragraph's before the others.
-    if (!within(k)) k++;
-    const before = list[k]?.end;
-    if (!before || k >= i || !within(k)) return;
+    let first: number | undefined;
+    for (let k = i - 1; k >= 0 && (empty(k) || within(k)); k--) {
+      if (empty(k)) continue;
+      first = k;
+      if (!text(list[k]?.content ?? []).every((a) => a.ins === id)) break;
+    }
+    const before = first === undefined ? undefined : list[first]?.end;
+    if (!before) return;
     // (Not where that would make a list item of the old text, or of the new: edits can't split or join list
     // items yet.)
     const changed = reblocks(old, before.props);
@@ -230,7 +245,11 @@ export const threadKey = (id: string) => `\uE000${id}\uE001`;
 /** The docmd of a comment's author, and of its status if it has one: `@Author` or `@Author; resolved`. */
 export const byline = (name: string, status?: string) => `@${name}${status ? `; ${status}` : ""}`;
 
-/** A thread as docmd: each post a comment, `{>>@Author: text<<}`; the first says if the thread is resolved. */
+/** A comment as docmd: `{>>@Author: text<<}`, or `{>>@Author; status: text<<}`. */
+export const comment = (name: string | null | undefined, content: string | null | undefined, status?: string) =>
+  `{>>${byline(field(name ?? "Unknown", ":;"), status)}: ${field((content ?? "").replace(/\s*\n\s*/g, " "))}<<}`;
+
+/** A thread as docmd: each post a comment; the first says if the thread is resolved. */
 function threadAnnotation(c: Comment, index: number): Atom {
   // Posts that only resolve or reopen the thread have no text.
   const posts = [c.headPost, ...(c.replies ?? [])].filter((p) => p?.content);
@@ -238,11 +257,7 @@ function threadAnnotation(c: Comment, index: number): Atom {
   const id = c.commentId ?? "";
   return {
     ...annotation(threadKey(id), index, id),
-    nodes: posts.map((p, k) =>
-      raw(
-        `{>>${byline(field(p?.author?.displayName ?? "Unknown", ":;"), k ? undefined : resolved)}: ${field((p?.content ?? "").replace(/\s*\n\s*/g, " "))}<<}`,
-      ),
-    ),
+    nodes: posts.map((p, k) => raw(comment(p?.author?.displayName, p?.content, k ? undefined : resolved))),
   };
 }
 
@@ -292,17 +307,22 @@ function structural(ctx: Context, content: docs_v1.Schema$StructuralElement[], i
   for (const el of content) {
     if (el.paragraph) atoms.push(...paragraph(ctx, el.paragraph, inCell));
     else if (el.table) {
-      atoms.push(boundary("table", el.startIndex ?? 0));
+      // A suggested table, row or column (its cells) is a suggestion on its boundaries.
+      const by = (x: { suggestedInsertionIds?: string[] | null; suggestedDeletionIds?: string[] | null }) => ({
+        ...(x.suggestedInsertionIds?.[0] ? { ins: x.suggestedInsertionIds[0] } : {}),
+        ...(x.suggestedDeletionIds?.[0] ? { del: x.suggestedDeletionIds[0] } : {}),
+      });
+      atoms.push({ ...boundary("table", el.startIndex ?? 0), ...by(el.table) });
       for (const row of el.table.tableRows ?? []) {
-        atoms.push(boundary("row", row.startIndex ?? 0));
+        atoms.push({ ...boundary("row", row.startIndex ?? 0), ...by(row) });
         for (const cell of row.tableCells ?? []) {
-          atoms.push(boundary("cell", cell.startIndex ?? 0));
+          atoms.push({ ...boundary("cell", cell.startIndex ?? 0), ...by(cell) });
           const inner = structural(ctx, cell.content ?? [], true);
           showEmptyCell(inner.filter((a) => a.kind === "end"));
           atoms.push(...inner);
         }
       }
-      atoms.push(boundary("/table", (el.endIndex ?? 1) - 1));
+      atoms.push({ ...boundary("/table", (el.endIndex ?? 1) - 1), ...by(el.table) });
     } else {
       // Every body starts with an implicit section break without a start index; it isn't content.
       const kind = BLOCKS.find((k) => el[k]);
@@ -325,19 +345,22 @@ function paragraph(ctx: Context, p: docs_v1.Schema$Paragraph, inCell: boolean): 
   // A new paragraph (all its text a suggested insertion) shows with the style changes suggested on it: like
   // those on suggested text, they're part of the suggestion.
   const content = atoms.slice(0, -1);
-  // (Whitespace aside: docmd doesn't show it at a paragraph's edges.)
+  const added = whole(content, (a) => !!a.ins);
+  // (Nor those on a paragraph whose text is all deleted: once it is, the paragraph is empty, and its style
+  // doesn't show.)
+  const removed = whole(content, (a) => !!a.del && !a.ins);
   const words = content.filter((a) => !blank(a));
-  const added = words.length > 0 && words.every((a) => a.ins);
   end.props = propsOf(ctx, added ? suggestedParagraph(p, words[0]?.ins) : p, inCell, true);
   if (added && !end.ins) ctx.unsuggested.set(end, propsOf(ctx, p, inCell, false));
   // Paragraph-level suggestions (style or bullet changes), unless the whole paragraph is a suggestion: docmd
   // shows those that change what block the paragraph is (see `reblocks`).
   const inserted = new Set([...words, end].map((a) => a.ins));
-  const ids = added
-    ? []
-    : Object.keys({ ...p.suggestedParagraphStyleChanges, ...p.suggestedBulletChanges }).filter(
-        (id) => !inserted.has(id),
-      );
+  const ids =
+    added || removed
+      ? []
+      : Object.keys({ ...p.suggestedParagraphStyleChanges, ...p.suggestedBulletChanges }).filter(
+          (id) => !inserted.has(id),
+        );
   const reprops = ids.length ? propsOf(ctx, suggestedParagraph(p), inCell, false, end.props) : undefined;
   end.styleChanges = reprops && reblocks(end.props, reprops) ? ids : [];
   if (end.styleChanges.length) end.reprops = reprops;
@@ -456,13 +479,18 @@ export function asShown(segments: Segment[]): Segment[] {
   return segments.map(({ id, atoms }) => {
     const copy = atoms.map((a) => ({ ...a }));
     let cell: Atom[] | undefined;
+    let previous: Atom | undefined;
     for (const { content, end: a } of paragraphs(copy)) {
       if (a?.kind === "end") {
         const atoms = content.filter((b) => b.kind !== "annotation");
         // A new paragraph or list item whose end is outside the markup ("- {++text++}") is written as new, its
-        // end included.
-        const id = atoms[0]?.ins;
-        if (isFresh(id) && !a.ins && !a.del && atoms.every((b) => b.ins === id)) a.ins = id;
+        // end included. Where the break before it is the insertion's ("a{++\n- text++}"), the doc reads that
+        // break as the old paragraph's, and this one's as new (see newParagraphs).
+        const id = atoms.find((b) => !blank(b))?.ins;
+        if (isFresh(id) && !a.ins && !a.del && whole(atoms, (b) => b.ins === id)) {
+          a.ins = id;
+          if (previous?.kind === "end" && previous.ins === id) previous.ins = undefined;
+        }
         shape(atoms, a);
         if (a.styleChanges.some(isFresh) && !reblocks(a.props, a.reprops)) {
           a.styleChanges = [];
@@ -475,7 +503,9 @@ export function asShown(segments: Segment[]): Segment[] {
             b.restyled = undefined;
           }
         cell?.push(a);
+        previous = a;
       } else if (a?.kind === "boundary") {
+        previous = a;
         showEmptyCell(cell);
         cell = a.key === "cell" ? [] : undefined;
       }
@@ -519,6 +549,14 @@ function count(ctx: Context, listId: string, level: number) {
 }
 
 const blank = (a: Atom) => a.kind === "text" && (a.key === " " || a.key === "\t");
+
+/** Whether all of a paragraph's text is suggested (whitespace and comments aside; docmd doesn't show them at a
+ * paragraph's edges): `test` says how. Then the suggestion is of the whole paragraph, its end included, as
+ * Markdown has no empty paragraphs. */
+export const whole = (content: Atom[], test: (a: Atom) => boolean) => {
+  const words = content.filter((a) => a.kind !== "annotation" && !blank(a));
+  return words.length > 0 && words.every(test);
+};
 
 /** Hides spaces and tabs at the paragraph's edges, which Markdown can't express. */
 function hideEdges(atoms: Atom[]) {
