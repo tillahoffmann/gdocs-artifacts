@@ -20,21 +20,18 @@ const basis = toDocmd(segments);
 const known = threadsOf(segments);
 
 /** Plans the doc's docmd replaced by `markdown`, as the edit tool does. */
-const planFor = (markdown: string, allowDetach = false, suggest = false) =>
-  planEdit(doc, { edits: [{ old: basis, new: markdown }], mode: suggest ? "suggest" : "direct", allowDetach });
-const replace = (old: string, next: string, suggest = false) => {
+const planFor = (markdown: string, allowDetach = false) =>
+  planEdit(doc, { edits: [{ old: basis, new: markdown }], allowDetach });
+const replace = (old: string, next: string) => {
   expect(basis).toContain(old);
-  return planFor(basis.replace(old, next), false, suggest);
+  return planFor(basis.replace(old, next));
 };
-const suggest = (old: string, next: string) => replace(old, next, true);
 
 test("docmd parses back to what it was rendered from", () => {
   // (Who made a suggestion is the doc's, not the docmd's: parsed, it's no one.)
   expect(toDocmd(parse(basis, footnotes), {})).toBe(basis.replace(/\{>>@[^:<]*<<\}/g, ""));
-  for (const suggest of [false, true]) {
-    const { batch, problems } = planFor(basis, false, suggest);
-    expect({ batch, problems }).toEqual({ batch: [], problems: [] });
-  }
+  const { batch, problems } = planFor(basis);
+  expect({ batch, problems }).toEqual({ batch: [], problems: [] });
 });
 
 test("replacing a word", () => {
@@ -69,9 +66,9 @@ test("commented text can be edited, but removing all of it needs allowDetach", (
 });
 
 /** Plans edits of the docmd as the edit tool does, comments and pending suggestions included. */
-const editing = (old: string, next: string, mode?: "direct") => {
+const editing = (old: string, next: string) => {
   expect(basis).toContain(old);
-  return planEdit(doc, { edits: [{ old, new: next }], mode });
+  return planEdit(doc, { edits: [{ old, new: next }] });
 };
 
 test("comments are added, replied to and resolved through edits, and otherwise read-only", () => {
@@ -100,7 +97,7 @@ test("comments are added, replied to and resolved through edits, and otherwise r
   ).toEqual([{ addCommentReply: { commentId: THREAD, post: { commentAction: "RESOLVE" } } }]);
   expect(codes(editing("in Q3", "in {==Q3==}{>>New.<<}{>>Reply.<<}"))).toEqual(["comments_read_only"]);
   // Removing a thread's markup resolves it; text edits can come with that.
-  expect(editing(ANCHORED, "send to all workspaces", "direct").batch).toEqual([
+  expect(editing(ANCHORED, "send to all workspaces").batch).toEqual([
     { insertText: { location: { index: 438 }, text: "send" } },
     { deleteContentRange: { range: { startIndex: 434, endIndex: 438 } } },
     { addCommentReply: { commentId: THREAD, post: { commentAction: "RESOLVE" } } },
@@ -139,8 +136,8 @@ test("insertions at one index go in in order", () => {
 });
 
 test("pending suggestions are accepted or rejected by removing their markup, and otherwise can't be edited", () => {
-  const choices = (old: string, next: string, mode?: "direct") => {
-    const r = editing(old, next, mode);
+  const choices = (old: string, next: string) => {
+    const r = editing(old, next);
     expect(r.problems).toEqual([]);
     return r.batch;
   };
@@ -152,7 +149,7 @@ test("pending suggestions are accepted or rejected by removing their markup, and
   expect(choices(restyled, "important")).toEqual([{ rejectSuggestion: { suggestionId: "suggest.lelfozq0mw3i" } }]);
   // The rest is planned on the doc as it is once they're accepted or rejected: "important" is at 529-538 once
   // "really " (529-536) is gone, and "seat" at 483 once "$20" (475-478) is.
-  expect(choices(`${deletion}${restyled}`, `${restyled} indeed`, "direct")).toEqual([
+  expect(choices(`${deletion}${restyled}`, `${restyled} indeed`)).toEqual([
     { acceptSuggestion: { suggestionId: "suggest.kofj33at3kam" } },
     { insertText: { location: { index: 538 }, text: " indeed" } },
   ]);
@@ -174,9 +171,11 @@ test("pending suggestions are accepted or rejected by removing their markup, and
 });
 
 test("suggestions are written in CriticMarkup, and go where it puts them", () => {
-  // Outside CriticMarkup, the text and its formatting stay as they are.
-  expect(codes(suggest("Bold with a", "Bold with one"))).toEqual(["unsupported_edit"]);
-  expect(codes(suggest("Bold with a", "Bold with **a**"))).toEqual(["unsupported_edit"]);
+  const suggest = (old: string, next: string) => {
+    const r = replace(old, next);
+    if (r.requests.length) expect(r.suggest).toBe(true);
+    return r;
+  };
   // A replace reads as written: the old text first, or the new.
   expect(suggest("Bold with a", "Bold with {~~a~>one~~}").requests).toEqual([
     { insertText: { location: { index: 309 }, text: "one" } },
@@ -196,15 +195,29 @@ test("suggestions are written in CriticMarkup, and go where it puts them", () =>
   // At a comment's end, new text goes in first or it would fall outside the comment.
   expect(codes(suggest("all workspaces==}", "all {~~workspaces~>regions~~}==}"))).toEqual(["comments_read_only"]);
   expect(suggest("all workspaces==}", "all {++regions++}{--workspaces--}==}").problems).toEqual([]);
-  // A heading level, as a change of the paragraph's Markdown; not outside CriticMarkup.
+  // A heading level, as a change of the paragraph's Markdown.
   expect(suggest("\n\nBold with a", "\n\n{++## ++}Bold with a").requests.map((r) => Object.keys(r)[0])).toEqual([
     "updateParagraphStyle",
   ]);
-  expect(codes(suggest("\n\nBold with a", "\n\n# Bold with a"))).toEqual(["unsupported_edit"]);
 });
 
-test("edits create chips, but not suggestions when written directly", () => {
-  expect(codes(replace("per seat.", "per {++new++} seat."))).toEqual(["unsupported_edit"]);
+test("changes outside CriticMarkup are made directly, and the suggestions once they're written", () => {
+  const direct = replace("Bold with a", "Bold with one");
+  expect([direct.suggest, direct.later]).toEqual([false, false]);
+  expect(direct.requests).toEqual([
+    { insertText: { location: { index: 309 }, text: "one" } },
+    { deleteContentRange: { range: { startIndex: 308, endIndex: 309 } } },
+  ]);
+  expect(replace("\n\nBold with a", "\n\n# Bold with a").requests.map((r) => Object.keys(r)[0])).toEqual([
+    "updateParagraphStyle",
+  ]);
+  // Both: the direct changes first; the suggestions are planned on the doc as they leave it.
+  const both = replace("Bold with a", "Bold {++big ++}with one");
+  expect([both.problems, both.suggest, both.later]).toEqual([[], false, true]);
+  expect(both.requests).toEqual(direct.requests);
+});
+
+test("edits create chips", () => {
   expect(replace("Chips:", "Chips: {{date:2027-01-01}}").batch).toEqual([
     { insertDate: { location: { index: 380 }, dateElementProperties: { timestamp: "2027-01-01T12:00:00Z" } } },
     { insertText: { location: { index: 381 }, text: " " } },
@@ -250,7 +263,7 @@ test("a chip goes in between the text around it, as one of the tab's", () => {
 test("a run of spaces shows as one, and goes with it", () => {
   const d = docOf([{ parts: [{ text: "one  \t two" }] }]);
   expect(toDocmd(load(d).segments)).toBe("one two\n\nend\n");
-  const edit = (next: string) => planEdit(d, { edits: [{ old: "one two", new: next }], mode: "direct" }).requests;
+  const edit = (next: string) => planEdit(d, { edits: [{ old: "one two", new: next }] }).requests;
   expect(edit("two")).toEqual([{ deleteContentRange: { range: { startIndex: 1, endIndex: 8 } } }]);
   expect(edit("one")).toEqual([{ deleteContentRange: { range: { startIndex: 4, endIndex: 11 } } }]);
 });

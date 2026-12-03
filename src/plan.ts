@@ -208,7 +208,7 @@ function planSegment(
   const all = segment.atoms.filter((x) => x.kind !== "annotation");
   const ends = all.filter((x) => x.kind === "end");
   const pending = suggestions(segment.atoms);
-  // Suggestions in the docmd: pending ones, with their IDs, and new ones, in suggest mode.
+  // Suggestions in the docmd: pending ones, with their IDs, and new ones, when it suggests.
   const ids = suggestions(edited);
   const problems: Problem[] = [];
   for (const id of ids)
@@ -267,7 +267,7 @@ function planSegment(
 }
 
 /**
- * Suggest mode: the docmd's atoms against the doc's, in order. Outside the new CriticMarkup they must be the
+ * Suggesting: the docmd's atoms against the doc's, in order. Outside the new CriticMarkup they must be the
  * same; each run of new suggested text becomes a hunk, and a new suggested style change becomes the formatting
  * to write. Returns the atoms as they'd be written directly (the new text without its suggestion, the old text
  * it deletes left out), with the hunks in token (here: atom) coordinates.
@@ -375,12 +375,9 @@ const end = (a: Atom) => (a.index ?? 0) + (a.size ?? 0);
 const length = (a: Atom) => (a.kind === "text" ? a.key.length : a.kind === "annotation" ? 0 : 1);
 
 const SUGGEST =
-  "As suggestions (the default mode), write each change in CriticMarkup: {++added++}, {--removed--}, " +
-  "{~~old~>new~~}, and formatting as {~~word~>**word**~~}; the rest stays as read shows it. " +
-  'Pass mode "direct" only if the user asked for direct edits.';
-const DIRECT =
-  'CriticMarkup makes suggestions, which mode "direct" doesn\'t: write the change itself, or leave out mode to ' +
-  "suggest it.";
+  "Suggest each change in CriticMarkup: {++added++}, {--removed--}, {~~old~>new~~}, and formatting as " +
+  "{~~word~>**word**~~}; changes outside it are made directly.";
+const DIRECT = "a new suggestion can't be written as a direct change.";
 const UNKNOWN = "a suggestion that isn't in this tab.";
 const PARAGRAPH_SUGGESTION =
   "a heading or list item changed outside CriticMarkup. Suggest it as a change of the whole line: " +

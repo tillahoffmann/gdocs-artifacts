@@ -99,7 +99,7 @@ describeAccounts((account) => {
     const api = await connect(account);
     const id = await commentedDoc(api, "edit direct");
     const expected = intended(await api.getDoc(id), EDITS);
-    const out = await edit(api, id, { mode: "direct", edits: EDITS });
+    const out = await edit(api, id, { edits: EDITS });
     expect(out.join("\n")).not.toContain("doesn't read as intended");
     expect(shown(await api.getDoc(id))).toEqual(expected);
   });
@@ -120,6 +120,25 @@ describeAccounts((account) => {
       ids.map((suggestionId) => ({ acceptSuggestion: { suggestionId } })),
     );
     expect(shown(await api.getDoc(id))).toEqual(expected);
+  });
+
+  test("an edit makes its plain changes directly and its CriticMarkup ones as suggestions", async () => {
+    const api = await connect(account);
+    const id = await commentedDoc(api, "edit both");
+    const out = await edit(api, id, {
+      edits: [
+        { old: "Intro with", new: "Intro {++now ++}with" },
+        { old: "Last paragraph.", new: "Final paragraph." },
+        { old: "- two", new: "- two\n- {++three++}" },
+      ],
+    });
+    expect(out.join("\n")).toContain("Made the direct changes.");
+    expect(out.join("\n")).toContain("Wrote the suggestions.");
+    expect(out.join("\n")).not.toContain("doesn't read as intended");
+    const after = render(await api.getDoc(id));
+    expect(after).toMatch(/Intro \{\+\+now \+\+\}\{>>[^<]*<<\}with/);
+    expect(after).toMatch(/\{\+\+- three\+\+\}\{>>[^<]*<<\}/);
+    expect(after).toContain("\nFinal paragraph.");
   });
 
   test("comments are added, replied to and resolved, and suggestions accepted and rejected, through edits", async () => {
