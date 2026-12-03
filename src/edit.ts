@@ -2,7 +2,7 @@
 // into batchUpdate requests, which are written as suggestions (or directly) and checked by reading back.
 import { diffLines } from "diff";
 import type { docs_v1 } from "googleapis";
-import { adopt, decide, type NewComment, newPosts, placeComments } from "./actions.js";
+import { adopt, changesReplies, decide, type NewComment, newPosts, placeComments } from "./actions.js";
 import { comparable, load, type Opaque, parse, renderTab, toDocmd, Unsupported } from "./docmd.js";
 import { ToolError } from "./errors.js";
 import type { clients } from "./google.js";
@@ -19,7 +19,7 @@ import {
   threadKey,
 } from "./ir.js";
 import { plan } from "./plan.js";
-import { raw } from "./rules.js";
+import { insertElement, raw } from "./rules.js";
 
 type Api = ReturnType<typeof clients>;
 type Doc = docs_v1.Schema$Document;
@@ -217,7 +217,7 @@ export type EditOptions = { tab?: string; mode?: "suggest" | "direct"; edits: Ed
 export function planEdit(doc: Doc, opts: EditOptions) {
   const suggest = opts.mode !== "direct";
   // Edits apply to docmd as read shows it by default, with open threads inline.
-  const { segments, threads: anchoredThreads } = load(doc, { tabId: opts.tab });
+  const { tab, segments, threads: anchoredThreads } = load(doc, { tabId: opts.tab });
   const { docmd, opaque } = renderTab(segments);
   const known = threadsOf(segments);
   const target = applyEdits(docmd, opts.edits, known);
@@ -270,6 +270,7 @@ export function planEdit(doc: Doc, opts: EditOptions) {
     mine: (doc.suggestions ?? []).filter((s) => s.headPost?.author?.me).map((s) => s.suggestionId ?? ""),
     docmd: (atoms) => toDocmd([{ id: "", atoms: shown(atoms) }]).trim(),
     name,
+    element: (key, location) => insertElement(key, location, tab),
   });
   // A thread whose text all goes is detached (it stays, open); one whose markup goes and text stays, resolved.
   const resolving = gone.filter((t) => !planned.detached.includes(t));
@@ -284,17 +285,30 @@ export function planEdit(doc: Doc, opts: EditOptions) {
       c === "accept" ? { acceptSuggestion: { suggestionId } } : { rejectSuggestion: { suggestionId } },
     ),
     ...requests,
-    ...replies.map(({ thread, content }) => ({ addCommentReply: { commentId: thread, post: { content } } })),
+    ...replies.map((r) => ({
+      addCommentReply: {
+        ...("thread" in r ? { commentId: r.thread } : { suggestionId: r.suggestion }),
+        post: { content: r.content },
+      },
+    })),
     ...resolving.map((commentId) => ({ addCommentReply: { commentId, post: { commentAction: "RESOLVE" } } })),
   ];
   // The planner's problems follow from these, so they're left out until these are fixed.
   const first = rewritten.length
     ? [{ code: "comments_read_only" as const, message: REWRITTEN }]
-    : [...commentProblems, ...choiceProblems];
+    : [
+        ...new Map(
+          [...changesReplies(segments, target), ...commentProblems, ...choiceProblems].map((p) => [p.message, p]),
+        ).values(),
+      ];
   const problems = first.length ? first : planned.problems;
   const outcome = [
     ...[...choices].map(([id, c]) => `${c === "accept" ? "Accepted" : "Rejected"} the suggestion "${name(id)}".`),
-    ...[...new Set(replies.map((r) => r.thread))].map((t) => `Replied to the comment on "${quotes.get(t) ?? ""}".`),
+    ...[...new Set(replies.map((r) => ("thread" in r ? `t${r.thread}` : `s${r.suggestion}`)))].map((k) =>
+      k[0] === "t"
+        ? `Replied to the comment on "${quotes.get(k.slice(1)) ?? ""}".`
+        : `Replied to the suggestion "${name(k.slice(1))}".`,
+    ),
     ...resolving.map((t) => `Resolved the comment on "${quotes.get(t) ?? ""}".`),
     ...planned.detached.map((t) => `The comment on "${quotes.get(t) ?? ""}" stays, without its text.`),
   ];

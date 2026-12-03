@@ -5,7 +5,7 @@ import { diffArrays } from "diff";
 import type { docs_v1 } from "googleapis";
 import { type Atom, asShown, type Choice, isFresh, resolved, type Segment, suggestions } from "./ir.js";
 import type { Problem } from "./plan.js";
-import { MARKS, unescapeField } from "./rules.js";
+import { BYLINE, MARKS, unescapeField } from "./rules.js";
 
 /** What distinguishes atoms when the edited docmd is compared with a resolved doc. */
 const key = (a: Atom) => {
@@ -117,15 +117,15 @@ export function adopt(segments: Segment[], next: Segment[]): Segment[] {
 
 /** A comment the edit adds: what it says and the atoms it's on, in one segment of the edited docmd. */
 export type NewComment = { content: string; segment: string; on: Atom[] };
-/** A reply the edit adds to a thread. */
-export type Reply = { thread: string; content: string };
+/** A reply the edit adds to a comment thread, or to a pending suggestion. */
+export type Reply = { thread: string; content: string } | { suggestion: string; content: string };
 
 const isPost = (a?: Atom) => a?.kind === "annotation" && !a.thread && a.key.startsWith("{>>");
 
 /**
  * The posts the edited docmd adds, as CriticMarkup comments without an ID: right after a thread, a reply to
- * it; right after {==text==}, a new comment on that text. Returns them, and the docmd without them, as the
- * rest of the edit is planned.
+ * it; right after a pending suggestion (and who made it), a reply to that; right after {==text==}, a new
+ * comment on that text. Returns them, and the docmd without them, as the rest of the edit is planned.
  */
 export function newPosts(next: Segment[]) {
   const comments: NewComment[] = [];
@@ -162,6 +162,14 @@ export function newPosts(next: Segment[]) {
         drop.add(k);
         continue;
       }
+      const suggestion =
+        before?.kind === "annotation" ? undefined : (before?.ins ?? before?.del ?? before?.styleChanges[0]);
+      if (suggestion) {
+        if (isFresh(suggestion)) problem(REPLY_TO_NEW_SUGGESTION);
+        else replies.push({ suggestion, content });
+        drop.add(k);
+        continue;
+      }
       if (p !== k - 1) {
         problem(REPLY_TO_NEW);
         continue;
@@ -183,8 +191,15 @@ export function newPosts(next: Segment[]) {
 
 const ofKind = (a: Atom | undefined, ...kinds: Atom["kind"][]) => !!a && kinds.includes(a.kind);
 
-/** The start of a post that's in the doc: `@Author: ` or `@Author; status: `. */
-const BYLINE = /^@(?:\\.|[^\\:;])+(?:; \w+)?: /;
+/** Whether the edited docmd changes a reply to a pending suggestion: the parser leaves those out, with who made
+ * the suggestion, so each one with an author must be one of the doc's. (Threads' comments are checked in
+ * edit.ts.) */
+export function changesReplies(segments: Segment[], target: string): Problem[] {
+  const known = new Set(segments.flatMap((s) => s.atoms.flatMap((a) => Object.values(a.replies ?? {}).flat())));
+  const posts = target.match(/\{>>@(?:\\.|[^\\])*?<<\}/g) ?? [];
+  const changed = posts.some((p) => BYLINE.test(p.slice(3)) && !known.has(p.replace(/\\\|/g, "|")));
+  return changed ? [{ code: "comments_read_only", message: CHANGED_POST }] : [];
+}
 
 const CHANGED_POST =
   "the edit changes what a comment in the doc says (one that starts with @Author:), which can't be changed. Write " +
@@ -195,6 +210,10 @@ const NEW_COMMENT =
   "(the text can't hold the {== or ==} of another thread); a reply goes after its thread's last comment.";
 
 const REPLY_TO_NEW = "a reply to a new comment can't be added in the same edit; add it once the comment exists.";
+
+const REPLY_TO_NEW_SUGGESTION =
+  "a comment right after a new suggestion would be a reply to it, which can't be added in the same edit; add " +
+  "it once the suggestion exists.";
 
 /**
  * Where the new comments go in the doc as written: the edited docmd's atoms (without the comments) are matched

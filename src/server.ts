@@ -42,7 +42,8 @@ export async function serve(version: string) {
         "Read one tab of a Google Doc as Markdown. Open comment threads and pending suggestions are inline as " +
         "CriticMarkup: {==quoted text==}{>>@Author: text<<}{>>@Author: reply<<} (a resolved thread's first comment " +
         "is @Author; resolved:), and {++inserted++}, {--deleted--} or {~~old~>new~~} followed by who suggested " +
-        "it, {>>@Author<<} (a suggested heading or list change is one of the paragraph's whole line). People " +
+        "it, {>>@Author<<}, and replies to it, {>>@Author: reply<<} (a suggested heading or list change is one " +
+        "of the paragraph's whole line). People " +
         "are @[Name](mailto:email); dates, Drive links and dropdowns are {{date:…}}, " +
         "{{link:<url>|<title>}} and {{dropdown:<title>=<option>}}; anything else without a Markdown form is " +
         "{{opaque:<kind>:<id>}}; a paragraph docmd can't show (some suggestions in code, say) is " +
@@ -135,7 +136,10 @@ export async function serve(version: string) {
         "Edit one tab of a Google Doc by replacing text in its docmd (the Markdown that read returns). Each " +
         "edit replaces `old`, which must match exactly once (or pass nth), with `new`; edits apply in order. " +
         "Copy old as read shows it, comment markup included. Formatting is Markdown: **bold**, *italic*, " +
-        "~~strike~~, `code`, [links](url), # headings, new paragraphs and list items. By default changes are " +
+        "~~strike~~, `code`, [links](url), # headings, paragraphs and list items (at any level; bullets or " +
+        "numbers), and chips as read shows them: @[Name](mailto:email), {{date:YYYY-MM-DD}}, {{link:<url>|<title>}} " +
+        "and {{dropdown:<title>=<option>}} (one of the tab's dropdowns); Docs fills in a person's name and a " +
+        "link's title. By default changes are " +
         "suggestions the doc's editors accept or reject, written in CriticMarkup: {++added++}, {--removed--}, " +
         "{~~old~>new~~}, and formatting as {~~word~>**word**~~}; a new paragraph or list item is all {++…++}, " +
         "and a heading or list change is a change of the whole line, {~~## Title~>### Title~~}, on its own " +
@@ -143,8 +147,9 @@ export async function serve(version: string) {
         "must be Markdown that says what's meant). Text outside the markup stays as read shows it, and the doc " +
         'then reads as written. In mode "direct" (only when the user asked for direct edits) write the change ' +
         "itself. Comments and pending suggestions are edits too, in either mode: {==text==}{>>comment<<} adds a " +
-        "comment, and {>>reply<<} after a thread's last comment replies to it (both without @Author: they're " +
-        "yours); removing a thread's highlight and comments resolves it; removing a pending suggestion's markup " +
+        "comment, and {>>reply<<} after a thread's last comment, or after a pending suggestion's " +
+        "{>>@Author<<} and replies, replies to it (both without @Author: they're yours; what's there can't be " +
+        "changed); removing a thread's highlight and comments resolves it; removing a pending suggestion's markup " +
         "(its {>>@Author<<} can go or stay) accepts it if its new text stays, or rejects it if its old text " +
         "stays. Otherwise leave threads and pending suggestions as they are. Text " +
         "with open comments can be edited, but removing all of a thread's text is refused without allowDetach " +

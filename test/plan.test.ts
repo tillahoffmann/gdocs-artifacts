@@ -203,9 +203,48 @@ test("suggestions are written in CriticMarkup, and go where it puts them", () =>
   expect(codes(suggest("\n\nBold with a", "\n\n# Bold with a"))).toEqual(["unsupported_edit"]);
 });
 
-test("edits can't create chips, or suggestions when written directly", () => {
+test("edits create chips, but not suggestions when written directly", () => {
   expect(codes(replace("per seat.", "per {++new++} seat."))).toEqual(["unsupported_edit"]);
-  expect(codes(replace("Chips:", "Chips: {{date:2027-01-01}}"))).toEqual(["unsupported_edit"]);
+  expect(replace("Chips:", "Chips: {{date:2027-01-01}}").batch).toEqual([
+    { insertDate: { location: { index: 380 }, dateElementProperties: { timestamp: "2027-01-01T12:00:00Z" } } },
+    { insertText: { location: { index: 381 }, text: " " } },
+  ]);
+});
+
+test("a chip goes in between the text around it, as one of the tab's", () => {
+  const d = docOf([{ parts: [{ text: "hello world" }] }]);
+  const tab = d.tabs?.[0]?.documentTab as docs_v1.Schema$DocumentTab;
+  tab.dropdownDefinitions = {
+    "kix.dd1": {
+      dropdownDefinitionId: "kix.dd1",
+      dropdownDefinitionProperties: {
+        title: "Status",
+        options: [
+          { optionId: "dropdownItem.a1", displayValue: "Done" },
+          { optionId: "dropdownItem.b2", displayValue: "Open" },
+        ],
+      },
+    },
+  };
+  const edit = (chips: string) => planEdit(d, { edits: [{ old: "hello world", new: `hello {++${chips} ++}world` }] });
+  expect(edit("a @[Ann](mailto:ann@example.com) and {{link:https://example.com/a\\|b|Title}}").batch).toEqual([
+    { insertText: { location: { index: 7 }, text: "a " } },
+    { insertPerson: { location: { index: 9 }, personProperties: { email: "ann@example.com" } } },
+    { insertText: { location: { index: 10 }, text: " and " } },
+    { insertRichLink: { location: { index: 15 }, richLinkProperties: { uri: "https://example.com/a|b" } } },
+    { insertText: { location: { index: 16 }, text: " " } },
+  ]);
+  expect(edit("{{dropdown:Status=Open}}").batch[0]).toEqual({
+    insertDropdown: { location: { index: 7 }, dropdownDefinitionId: "kix.dd1", selectedOptionId: "dropdownItem.b2" },
+  });
+  expect(edit("{{date:2026-12-24T09:30:00Z}}").batch[0]).toEqual({
+    insertDate: {
+      location: { index: 7 },
+      dateElementProperties: { timestamp: "2026-12-24T09:30:00.000Z", timeFormat: "TIME_FORMAT_HOUR_MINUTE" },
+    },
+  });
+  for (const chip of ["{{dropdown:Status=Nope}}", "{{date:soon}}", "{{opaque:x:1}}"])
+    expect(codes(edit(chip))).toEqual(["unsupported_edit"]);
 });
 
 test("a run of spaces shows as one, and goes with it", () => {
@@ -322,20 +361,65 @@ test("a pending paragraph style suggestion is a change of the paragraph's line, 
   expect(choose("Title")).toEqual([{ rejectSuggestion: { suggestionId: "s1" } }]);
 });
 
-test("a new list item joins its list, or is refused", () => {
+test("a new list item joins its list, at any level, which makes the list again (directly)", () => {
   const items = (...levels: number[]) => docOf(levels.map((level, k) => ({ parts: [{ text: `item${k}` }], level })));
   const add = (s: string) => s.replace(/(- item1\n)/, "$1- {++new++}\n");
   // After an item at its level, it joins the list.
   expect(planOn(items(0, 0), add, true).requests).toEqual([{ insertText: { location: { index: 12 }, text: "\nnew" } }]);
-  // After a nested item it would have to be nested too, or start a separate list: neither is what docmd says.
+  // After a nested item, at a level above it: no request changes an item's level, so the list is made again,
+  // with each item's level the number of tabs before it. As a suggestion, Docs doesn't make a list again: the
+  // new item would join at the nested item's level.
   expect(codes(planOn(items(0, 1), add, true))).toEqual(["unsupported_edit"]);
-  expect(codes(planOn(items(0, 1), (s) => add(s).replace("{++new++}", "new")))).toEqual(["unsupported_edit"]);
-  // Nor can an item move into a list next to it.
+  const rebuilt = [
+    { insertText: { location: { index: 13 }, text: "new\n" } },
+    { deleteParagraphBullets: { range: { startIndex: 6, endIndex: 13 } } },
+    {
+      updateParagraphStyle: {
+        range: { startIndex: 6, endIndex: 13 },
+        paragraphStyle: {},
+        fields: "indentStart,indentFirstLine",
+      },
+    },
+    { insertText: { location: { index: 7 }, text: "\t" } },
+    { createParagraphBullets: { range: { startIndex: 1, endIndex: 18 }, bulletPreset: "BULLET_DISC_CIRCLE_SQUARE" } },
+  ];
+  expect(planOn(items(0, 1), (s) => add(s).replace("{++new++}", "new")).requests).toEqual(rebuilt);
+  // An item moves into the list next to it.
   const two = docOf([
     { parts: [{ text: "a" }], level: 0 },
     { parts: [{ text: "b" }], level: 0, list: "other" },
   ]);
-  expect(codes(planOn(two, (s) => s.replace("- a\n\n* b", "- a\n- b")))).toEqual(["unsupported_edit"]);
+  expect(planOn(two, (s) => s.replace("- a\n\n* b", "- a\n- b")).requests).toEqual([
+    { deleteParagraphBullets: { range: { startIndex: 2, endIndex: 5 } } },
+    {
+      updateParagraphStyle: {
+        range: { startIndex: 2, endIndex: 5 },
+        paragraphStyle: {},
+        fields: "indentStart,indentFirstLine",
+      },
+    },
+    { createParagraphBullets: { range: { startIndex: 1, endIndex: 5 }, bulletPreset: "BULLET_DISC_CIRCLE_SQUARE" } },
+  ]);
+  // A list with bullets at one level and numbers at another can't be made again.
+  expect(codes(planOn(items(0, 1), (s) => s.replace("  - item1", "   1. item1")))).toEqual(["unsupported_edit"]);
+});
+
+test("new code inside a comment widened to a code span is in it; text at its real edge isn't", () => {
+  const code = { weightedFontFamily: { fontFamily: "Roboto Mono" } };
+  const d = docOf([
+    {
+      parts: [
+        { text: "x " },
+        { text: "a", style: code },
+        { text: "b", style: code, comment: "Hm" },
+        { text: "c", style: code },
+      ],
+    },
+  ]);
+  const edit = (to: string) => planOn(d, (s) => s.replace("{==`abc`==}", to), true);
+  expect(codes(edit("{=={~~`abc`~>`qabc`~~}==}"))).toEqual([]);
+  expect(codes(edit("{=={~~`abc`~>`abcq`~~}==}"))).toEqual([]);
+  expect(codes(edit("{=={++q++}`abc`==}"))).toEqual(["comments_read_only"]);
 });
 
 test("a new suggestion can't touch one of the user's own, which it would join", () => {
@@ -344,4 +428,38 @@ test("a new suggestion can't touch one of the user's own, which it would join", 
   expect(codes(planOn(d, add, true, ["s1"]))).toEqual(["anchors_affected"]);
   // Someone else's suggestion stays separate.
   expect(planOn(d, add, true).problems).toEqual([]);
+});
+
+test("replies to a pending suggestion show after who made it, and a comment there replies to it", () => {
+  const d = docOf([
+    {
+      parts: [
+        { text: "a" },
+        { text: "b", ins: "s1" },
+        { text: "c", del: "s2" },
+        { text: " d" },
+        { text: "e", ins: "s3" },
+      ],
+    },
+  ]);
+  const by = (id: string, name: string, replies: [string, string][] = []) => ({
+    suggestionId: id,
+    headPost: { author: { displayName: name } },
+    replies: replies.map(([n, content]) => ({ author: { displayName: n }, content })),
+  });
+  (d as { suggestions?: unknown[] }).suggestions = [
+    by("s1", "Ann Kim", [["Bob", "Why?"]]),
+    by("s2", "Ann Kim", [["Ann Kim", "Typo"]]),
+    by("s3", "Bob"),
+  ];
+  const docmd = toDocmd(load(d).segments);
+  expect(docmd).toContain("a{++b++}{--c--}{>>@Ann Kim<<}{>>@Bob: Why?<<}{>>@Ann Kim: Typo<<} d{++e++}{>>@Bob<<}");
+  const edit = (old: string, next: string) => planEdit(d, { edits: [{ old, new: next }] });
+  expect(edit(docmd, docmd).batch).toEqual([]);
+  expect(edit("Typo<<}", "Typo<<}{>>Agreed<<}").batch).toEqual([
+    { addCommentReply: { suggestionId: "s2", post: { content: "Agreed" } } },
+  ]);
+  // After a new suggestion, it would reply to what doesn't exist yet; what's there can't be changed.
+  expect(codes(edit(" d", " d{++x++}{>>why<<}"))).toEqual(["comments_read_only"]);
+  expect(codes(edit("Typo<<}", "Typo!<<}"))).toEqual(["comments_read_only"]);
 });

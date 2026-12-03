@@ -10,9 +10,9 @@ import { gfmTableFromMarkdown } from "mdast-util-gfm-table";
 import { gfmFootnote } from "micromark-extension-gfm-footnote";
 import { gfmStrikethrough } from "micromark-extension-gfm-strikethrough";
 import { gfmTable } from "micromark-extension-gfm-table";
-import { type Change, changeAt, type Projection, project, type Scan, scan, Unsupported } from "./critic.js";
+import { type Change, changeAt, type Note, type Projection, project, type Scan, scan, Unsupported } from "./critic.js";
 import { type Atom, fresh, reblocks, type Segment } from "./ir.js";
-import { BLOCKS, blockToken, isCode, MARKS, type Marks, type Props, raw, sameMarks } from "./rules.js";
+import { BLOCKS, BYLINE, blockToken, isCode, MARKS, type Marks, type Props, raw, sameMarks } from "./rules.js";
 import { docmdFromMarkdown, docmdSyntax } from "./syntax.js";
 
 export { Unsupported };
@@ -558,9 +558,20 @@ function merge(old: Reading, next: Reading, { changes, notes }: Scan, src: strin
     if (props.list) props.list = { ...props.list, id: lists.get(props.list.id) ?? props.list.id };
 
   // Comment markup goes where it is in the source: in the footnote it's in, before the atom after it. A
-  // change's authors, {>>@Name<<} after it, only say who made it: they're not part of the doc, and stay or go
-  // with it (but for one right after a highlight, which would be a new comment).
-  const authorship = new Set(notes.filter((n) => AUTHOR.test(n.value) && !src.startsWith("==}", n.at - 3)));
+  // change's authors, {>>@Name<<} after it, only say who made it, and the comments after them (or right after
+  // the change) are replies to it: they're not part of the doc, and stay or go with it. (But for a comment
+  // right after a highlight, which is a new comment.)
+  const authorship = new Set<Note>();
+  let chain = -1;
+  for (const n of notes) {
+    const after = (s: string) => src.startsWith(s, n.at - s.length);
+    const author = AUTHOR.test(n.value) && !after("==}");
+    const reply = BYLINE.test(n.value.slice(3)) && (n.at === chain || ["++}", "--}", "~~}"].some(after));
+    if (author || reply) {
+      authorship.add(n);
+      chain = n.at + n.value.length;
+    }
+  }
   for (const n of notes) {
     if (authorship.has(n)) continue;
     const footnote = [...old.spans, ...next.spans].find(([, [from, to]]) => n.at >= from && n.at < to)?.[0];
