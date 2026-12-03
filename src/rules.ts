@@ -419,8 +419,7 @@ const SUGGEST_LIST =
   "as a suggestion, a list item's level can't change, nor can an item move between lists (Docs doesn't " +
   "suggest those through its API). Suggested, items can lose their bullets; a paragraph can become an item " +
   "at the level of the item right before it, or start a list; and a top-level list can change between " +
-  "bullets and numbers. Otherwise edit directly (mode " +
-  '"direct"), if the user asked for that.';
+  "bullets and numbers. Otherwise make the change directly (without CriticMarkup), if the user asked for that.";
 
 const LIST_GAP =
   "this change of list structure would make a list again around a table, or around a paragraph that isn't in " +

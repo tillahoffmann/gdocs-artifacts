@@ -1,5 +1,5 @@
 // The edit and create_doc tools. An edit replaces text in a tab's docmd; the planner turns the edited docmd
-// into batchUpdate requests, which are written as suggestions (or directly) and checked by reading back.
+// into batchUpdate requests, written directly or, where it's CriticMarkup, as suggestions, and checked by reading back.
 import { diffLines } from "diff";
 import type { docs_v1 } from "googleapis";
 import { adopt, changesReplies, decide, type NewComment, newPosts, placeComments } from "./actions.js";
@@ -9,6 +9,7 @@ import type { clients } from "./google.js";
 import {
   type Atom,
   asShown,
+  isFresh,
   isThread,
   paragraphs,
   posts,
@@ -16,6 +17,7 @@ import {
   resolved,
   type Segment,
   shifts,
+  suggestions,
   threadKey,
 } from "./ir.js";
 import { plan } from "./plan.js";
@@ -211,13 +213,56 @@ function changes(before: string, after: string) {
 
 const isConflict = (e: unknown) => /does not match the latest revision/.test((e as Error).message ?? "");
 
-export type EditOptions = { tab?: string; mode?: "suggest" | "direct"; edits: Edit[]; allowDetach?: boolean };
+export type EditOptions = { tab?: string; edits: Edit[]; allowDetach?: boolean };
 
-/** Plans the edits on the doc: the requests of one batchUpdate, then the comments to add once it's written. */
+type Loaded = ReturnType<typeof load>;
+
+/** What each pending suggestion does ("Add: …"), for messages. */
+function names(doc: Doc) {
+  const summaries = new Map((doc.suggestions ?? []).map((s) => [s.suggestionId ?? "", s.summaryText ?? ""]));
+  return (id: string) => summaries.get(id)?.replace(/\s+/g, " ") || "a pending suggestion";
+}
+
+/** What the planner needs to know of the doc besides its text; thread ranges go through `shift`. */
+function planOptions(
+  doc: Doc,
+  { tab, threads }: Loaded,
+  known: Threads,
+  tabId: string | undefined,
+  allowDetach: boolean,
+  shift: (segment: string, index: number) => number = (_, i) => i,
+) {
+  const shown = (atoms: Atom[]) =>
+    atoms.map((a) => (a.thread && isThread(a) ? { ...a, nodes: (known.get(a.thread) ?? []).map(raw) } : a));
+  return {
+    tabId,
+    threads: threads.map(({ comment, ranges }) => ({
+      id: comment.commentId ?? "",
+      quote: comment.plainTextQuote ?? "",
+      ranges: ranges.map((r) => ({
+        ...r,
+        startIndex: shift(r.segmentId ?? "", r.startIndex ?? 0),
+        endIndex: shift(r.segmentId ?? "", r.endIndex ?? 0),
+      })),
+    })),
+    allowDetach,
+    mine: (doc.suggestions ?? []).filter((s) => s.headPost?.author?.me).map((s) => s.suggestionId ?? ""),
+    docmd: (atoms: Atom[]) => toDocmd([{ id: "", atoms: shown(atoms) }]).trim(),
+    name: names(doc),
+    element: (key: string, location: docs_v1.Schema$Location) => insertElement(key, location, tab),
+  };
+}
+
+/**
+ * Plans the edits on the doc. Changes written outside CriticMarkup are made directly, and changes in it are
+ * suggested: the first batchUpdate has the direct ones (or, if there are none, the suggestions), then the
+ * comments are added once it's written. Where an edit does both, `later` says the suggestions are planned on
+ * the doc once the direct changes are written (see planSuggestions).
+ */
 export function planEdit(doc: Doc, opts: EditOptions) {
-  const suggest = opts.mode !== "direct";
   // Edits apply to docmd as read shows it by default, with open threads inline.
-  const { tab, segments, threads: anchoredThreads } = load(doc, { tabId: opts.tab });
+  const loaded = load(doc, { tabId: opts.tab });
+  const { segments, threads: anchoredThreads } = loaded;
   const { docmd, opaque } = renderTab(segments);
   const known = threadsOf(segments);
   const target = applyEdits(docmd, opts.edits, known);
@@ -241,8 +286,7 @@ export function planEdit(doc: Doc, opts: EditOptions) {
   );
   // Pending suggestions the edit leaves out are accepted or rejected, and threads it leaves out are resolved
   // (unless their text goes too, with allowDetach); the rest is planned on the doc as it is once they are.
-  const summaries = new Map((doc.suggestions ?? []).map((s) => [s.suggestionId ?? "", s.summaryText ?? ""]));
-  const name = (id: string) => summaries.get(id)?.replace(/\s+/g, " ") || "a pending suggestion";
+  const name = names(doc);
   const { choices, problems: choiceProblems } = decide(segments, next, name);
   const gone = [...known.keys()].filter((t) => !target.includes(threadKey(t)));
   const unthreaded = segments.map((s) => ({
@@ -252,26 +296,15 @@ export function planEdit(doc: Doc, opts: EditOptions) {
   const base = resolved(unthreaded, choices);
   const shift = shifts(unthreaded, choices);
   const quotes = new Map(anchoredThreads.map(({ comment }) => [comment.commentId ?? "", comment.plainTextQuote ?? ""]));
-  const shown = (atoms: Atom[]) =>
-    atoms.map((a) => (a.thread && isThread(a) ? { ...a, nodes: (known.get(a.thread) ?? []).map(raw) } : a));
-  const planned = plan(base, next, {
-    tabId: opts.tab,
-    suggest,
-    threads: anchoredThreads.map(({ comment, ranges }) => ({
-      id: comment.commentId ?? "",
-      quote: comment.plainTextQuote ?? "",
-      ranges: ranges.map((r) => ({
-        ...r,
-        startIndex: shift(r.segmentId ?? "", r.startIndex ?? 0),
-        endIndex: shift(r.segmentId ?? "", r.endIndex ?? 0),
-      })),
-    })),
-    allowDetach: !!opts.allowDetach,
-    mine: (doc.suggestions ?? []).filter((s) => s.headPost?.author?.me).map((s) => s.suggestionId ?? ""),
-    docmd: (atoms) => toDocmd([{ id: "", atoms: shown(atoms) }]).trim(),
-    name,
-    element: (key, location) => insertElement(key, location, tab),
-  });
+  const options = planOptions(doc, loaded, known, opts.tab, !!opts.allowDetach, shift);
+  // The edit's new suggestions, rejected, leave its direct changes.
+  const fresh = new Map(
+    [...suggestions(next.flatMap((s) => s.atoms))].filter(isFresh).map((id) => [id, "reject" as const]),
+  );
+  const direct = plan(base, fresh.size ? resolved(asShown(next), fresh) : next, { ...options, suggest: false });
+  const suggestNow = fresh.size > 0 && !direct.requests.length && !direct.problems.length;
+  const planned = suggestNow ? plan(base, next, { ...options, suggest: true }) : direct;
+  const later = fresh.size > 0 && !suggestNow;
   // A thread whose text all goes is detached (it stays, open); one whose markup goes and text stays, resolved.
   const resolving = gone.filter((t) => !planned.detached.includes(t));
   // A new comment on a thread's text, as the thread goes: most likely, what the thread says was edited.
@@ -312,20 +345,49 @@ export function planEdit(doc: Doc, opts: EditOptions) {
     ...resolving.map((t) => `Resolved the comment on "${quotes.get(t) ?? ""}".`),
     ...planned.detached.map((t) => `The comment on "${quotes.get(t) ?? ""}" stays, without its text.`),
   ];
-  return { docmd, next, batch, requests, problems, comments, outcome };
+  return { docmd, next, batch, requests, suggest: suggestNow, later, problems, comments, outcome };
+}
+
+/** Plans the edit's new suggestions on the doc as it is once its direct changes are written. */
+export function planSuggestions(doc: Doc, tab: string | undefined, next: Segment[]) {
+  const loaded = load(doc, { tabId: tab });
+  const options = planOptions(doc, loaded, threadsOf(loaded.segments), tab, false);
+  return plan(loaded.segments, next, { ...options, suggest: true });
 }
 
 const REWRITTEN =
   "what a comment thread says can't be changed. To reply, add {>>your reply<<} after its last comment; to " +
   "resolve it, remove its highlight and comments.";
 
+/** Writes the requests, guarded by the doc's revision; returns undefined if someone changed the doc first. */
+async function write(api: Api, id: string, doc: Doc, requests: docs_v1.Schema$Request[], suggest: boolean) {
+  try {
+    const { data } = await api.call(
+      () =>
+        api.docs.documents.batchUpdate({
+          documentId: id,
+          requestBody: {
+            requests,
+            writeControl: { requiredRevisionId: doc.revisionId, ...(suggest ? { writeMode: "SUGGEST" } : {}) },
+          },
+        }),
+      id,
+    );
+    return { state: data.commentUpdateState };
+  } catch (e) {
+    if (!isConflict(e)) throw e;
+    return undefined;
+  }
+}
+
+const CONFLICT = "The doc keeps changing while the edit is planned; read it again and retry.";
+
 export async function edit(api: Api, id: string, opts: EditOptions): Promise<string[]> {
-  const suggest = opts.mode !== "direct";
   // The doc is read right before planning, and the write is guarded by that revision; if someone changed the
   // doc in between, the same text edits are planned again on the new revision.
   for (let attempt = 1; ; attempt++) {
     const doc = await api.getDoc(id);
-    const { docmd, next, batch, requests, problems, comments, outcome } = planEdit(doc, opts);
+    const { docmd, next, batch, requests, suggest, later, problems, comments, outcome } = planEdit(doc, opts);
     if (problems.length) {
       const code = (["unsupported_edit", "comments_read_only", "anchors_affected"] as const).find((c) =>
         problems.some((p) => p.code === c),
@@ -339,42 +401,45 @@ export async function edit(api: Api, id: string, opts: EditOptions): Promise<str
     if (!batch.length && !comments.length) return ["No changes: the edited text is what the doc already says."];
 
     let state: string | null | undefined;
-    if (batch.length)
-      try {
-        const { data } = await api.call(
-          () =>
-            api.docs.documents.batchUpdate({
-              documentId: id,
-              requestBody: {
-                requests: batch,
-                writeControl: {
-                  requiredRevisionId: doc.revisionId,
-                  ...(suggest && requests.length ? { writeMode: "SUGGEST" } : {}),
-                },
-              },
-            }),
-          id,
-        );
-        state = data.commentUpdateState;
-      } catch (e) {
-        if (!isConflict(e)) throw e;
+    if (batch.length) {
+      const written = await write(api, id, doc, batch, suggest && requests.length > 0);
+      if (!written) {
         if (attempt < 3) continue;
-        throw new ToolError(
-          "revision_conflict",
-          "The doc keeps changing while the edit is planned; read it again and retry.",
-        );
+        throw new ToolError("revision_conflict", CONFLICT);
       }
+      state = written.state;
+    }
 
     // What read shows now; it should be the edited docmd.
     let written = batch.length ? await api.getDoc(id) : doc;
-    const writtenSegments = load(written, { tabId: opts.tab }).segments;
     const out: string[] = [];
-    if (requests.length) out.push(`Applied the text changes ${suggest ? "as suggestions" : "directly"}.`);
+    if (requests.length) out.push(suggest ? "Wrote the suggestions." : "Made the direct changes.");
     out.push(...outcome);
     if (state === "ALL_FAILED_UNKNOWN_REASON")
       out.push("Google reports that saving comments or suggestions failed; read the doc to check what it holds now.");
+
+    // The suggestions of an edit that also changes text directly go on the text as that's written.
+    for (let tries = 1; later; tries++) {
+      const planned = planSuggestions(written, opts.tab, next);
+      if (planned.problems.length) {
+        const messages = [...new Set(planned.problems.map((p) => p.message))];
+        out.push(`The suggestions weren't written:\n${messages.map((m) => `- ${m}`).join("\n")}`);
+        break;
+      }
+      if (await write(api, id, written, planned.requests, true)) {
+        out.push("Wrote the suggestions.");
+        written = await api.getDoc(id);
+        break;
+      }
+      if (tries === 3) {
+        out.push(`The suggestions weren't written. ${CONFLICT}`);
+        break;
+      }
+      written = await api.getDoc(id);
+    }
+
     const intended = comparable(asShown(next));
-    const now = comparable(writtenSegments);
+    const now = comparable(load(written, { tabId: opts.tab }).segments);
     if (now !== intended)
       out.push(
         `The doc doesn't read as intended. Differences (- intended, + now in the doc):\n${changes(intended, now)}`,

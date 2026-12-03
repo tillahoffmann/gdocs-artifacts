@@ -139,14 +139,14 @@ export async function serve(version: string) {
         "~~strike~~, `code`, [links](url), # headings, paragraphs and list items (at any level; bullets or " +
         "numbers), and chips as read shows them: @[Name](mailto:email), {{date:YYYY-MM-DD}}, {{link:<url>|<title>}} " +
         "and {{dropdown:<title>=<option>}} (one of the tab's dropdowns); Docs fills in a person's name and a " +
-        "link's title. By default changes are " +
-        "suggestions the doc's editors accept or reject, written in CriticMarkup: {++added++}, {--removed--}, " +
+        "link's title. Changes written in CriticMarkup are suggestions the doc's editors accept or reject: " +
+        "{++added++}, {--removed--}, " +
         "{~~old~>new~~}, and formatting as {~~word~>**word**~~}; a new paragraph or list item is all {++…++}, " +
         "and a heading or list change is a change of the whole line, {~~## Title~>### Title~~}, on its own " +
         "between blank lines (CriticMarkup is read over the text: with every change accepted, and rejected, it " +
-        "must be Markdown that says what's meant). Text outside the markup stays as read shows it, and the doc " +
-        'then reads as written. In mode "direct" (only when the user asked for direct edits) write the change ' +
-        "itself. Comments and pending suggestions are edits too, in either mode: {==text==}{>>comment<<} adds a " +
+        "must be Markdown that says what's meant). Changes written without CriticMarkup are made directly, and " +
+        "an edit can do both; suggest changes unless the user asked for direct edits. The doc then reads as " +
+        "written. Comments and pending suggestions are edits too: {==text==}{>>comment<<} adds a " +
         "comment, and {>>reply<<} after a thread's last comment, or after a pending suggestion's " +
         "{>>@Author<<} and replies, replies to it (both without @Author: they're yours; what's there can't be " +
         "changed); removing a thread's highlight and comments resolves it; removing a pending suggestion's markup " +
@@ -158,7 +158,6 @@ export async function serve(version: string) {
       inputSchema: {
         doc,
         tab: z.string().optional().describe("Tab ID; defaults to the first tab"),
-        mode: z.enum(["suggest", "direct"]).optional().describe('"suggest" (default) or "direct"'),
         edits: z
           .array(
             z.object({
